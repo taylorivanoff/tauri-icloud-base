@@ -119,6 +119,102 @@ const TOOLBAR_HIDE_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Always ask Apple for a long-lived ("Keep me signed in") web session.
+///
+/// After any Apple ID sign-in (password, passkey, phone), iCloud POSTs
+/// `{dsWebAuthToken, accountCountryCode, extended_login, trustToken}` to
+/// `setup.icloud.com/.../accountLogin`. `extended_login` mirrors the sign-in
+/// widget's "Keep me signed in" checkbox, which defaults to off and is easy to
+/// miss (passkey sign-in never shows it prominently). With it off, Apple issues
+/// session-only `X-APPLE-WEBAUTH-*` cookies and expires the session server-side,
+/// so restoring them from cookies.json after a restart lands on Sign In again
+/// no matter what local expiry we give them. A desktop app is the user's own
+/// device, so force the extended session.
+const EXTENDED_LOGIN_SCRIPT: &str = r#"
+(function () {
+  if (window !== window.top) return;
+  if (window.__icloudWinExtendedLogin) return;
+  var host = String(location.hostname || '').toLowerCase();
+  if (!/(^|\.)icloud\.com(\.cn)?$/.test(host)) return;
+  window.__icloudWinExtendedLogin = true;
+
+  function isAccountLogin(url) {
+    try {
+      var u = new URL(String(url), location.href);
+      return /(^|\.)icloud\.com(\.cn)?$/.test(u.hostname) &&
+        /\/accountLogin\/?$/.test(u.pathname);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Returns the rewritten JSON body, or null to leave the request untouched.
+  function patchBody(body) {
+    if (typeof body !== 'string') return null;
+    try {
+      var data = JSON.parse(body);
+      if (!data || typeof data !== 'object' || !data.dsWebAuthToken) return null;
+      if (data.extended_login === true) return null;
+      data.extended_login = true;
+      return JSON.stringify(data);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  var nativeFetch = window.fetch;
+  if (typeof nativeFetch === 'function') {
+    window.fetch = function (input, init) {
+      var self = this;
+      var args = arguments;
+      try {
+        var isReq = typeof Request !== 'undefined' && input instanceof Request;
+        var url = isReq ? input.url : input;
+        var method = String((init && init.method) || (isReq ? input.method : 'GET')).toUpperCase();
+        if (method === 'POST' && isAccountLogin(url)) {
+          if (init && init.body != null) {
+            var patched = patchBody(init.body);
+            if (patched !== null) {
+              var next = Object.assign({}, init, { body: patched });
+              return nativeFetch.call(self, input, next);
+            }
+          } else if (isReq) {
+            return input.clone().text().then(function (text) {
+              var patched = patchBody(text);
+              if (patched === null) return nativeFetch.apply(self, args);
+              return nativeFetch.call(self, new Request(input, { body: patched }));
+            }, function () {
+              return nativeFetch.apply(self, args);
+            });
+          }
+        }
+      } catch (_) {}
+      return nativeFetch.apply(self, args);
+    };
+  }
+
+  var XHR = window.XMLHttpRequest && window.XMLHttpRequest.prototype;
+  if (XHR) {
+    var nativeOpen = XHR.open;
+    var nativeSend = XHR.send;
+    XHR.open = function (method, url) {
+      try {
+        this.__icloudWinAccountLogin =
+          String(method).toUpperCase() === 'POST' && isAccountLogin(url);
+      } catch (_) {}
+      return nativeOpen.apply(this, arguments);
+    };
+    XHR.send = function (body) {
+      if (this.__icloudWinAccountLogin) {
+        var patched = patchBody(body);
+        if (patched !== null) return nativeSend.call(this, patched);
+      }
+      return nativeSend.apply(this, arguments);
+    };
+  }
+})();
+"#;
+
 #[cfg(windows)]
 const WINDOW_CHROME_SCRIPT: &str = r#"
 (function () {
@@ -685,7 +781,10 @@ fn build_main_window(
             .user_agent(SAFARI_UA)
             .data_directory(webview_data)
             .initialization_script_for_all_frames(FONT_FIX_SCRIPT)
-            .initialization_script_for_all_frames(TOOLBAR_HIDE_SCRIPT);
+            .initialization_script_for_all_frames(TOOLBAR_HIDE_SCRIPT)
+            // Must run before iCloud's bundle so the accountLogin request is
+            // patched; it is not re-run from on_page_load for the same reason.
+            .initialization_script(EXTENDED_LOGIN_SCRIPT);
 
     // Frameless before create - set_decorations(false) after build can lose to the
     // initial Win32 frame, which stacks native caption buttons under our chrome.
@@ -938,6 +1037,17 @@ mod tests {
 
         let app_page = parse_app_url("https://www.icloud.com.cn/reminders");
         assert!(!is_icloud_home_redirect(&app_page, &target));
+    }
+
+    #[test]
+    fn extended_login_script_targets_account_login_only() {
+        // Top frame on iCloud only, never the idmsa auth iframe.
+        assert!(EXTENDED_LOGIN_SCRIPT.contains("window !== window.top"));
+        assert!(EXTENDED_LOGIN_SCRIPT.contains(r"icloud\.com(\.cn)?$"));
+        // Only the accountLogin POST carrying a dsWebAuthToken is rewritten.
+        assert!(EXTENDED_LOGIN_SCRIPT.contains(r"\/accountLogin\/?$"));
+        assert!(EXTENDED_LOGIN_SCRIPT.contains("data.dsWebAuthToken"));
+        assert!(EXTENDED_LOGIN_SCRIPT.contains("data.extended_login = true"));
     }
 
     #[test]
